@@ -4,20 +4,27 @@ import com.edifabric.nativex12.EdiFabricException;
 import com.edifabric.nativex12.EdiFabricX12;
 import com.edifabric.nativex12.ErrorCode;
 import com.edifabric.nativex12.LogLevel;
+import com.edifabric.nativex12.MergeSession;
 import com.edifabric.nativex12.ParseMode;
 import com.edifabric.nativex12.ParseResult;
+import com.edifabric.nativex12.ParseStreamResult;
 import com.edifabric.nativex12.SplitPart;
+import com.edifabric.nativex12.SplitSession;
 import com.edifabric.nativex12.SplitStep;
 import com.sun.jna.Pointer;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 
 /**
@@ -38,6 +45,7 @@ public final class ExampleAllFunctions {
 
     private static final Path ROOT = findRoot();
     private static final Path MAP_PATH = ROOT.resolve("map").resolve("map.json");
+    private static final Path MODEL_837P_PATH = ROOT.resolve("map").resolve("model837P.json");
     private static final Path SAMPLE_EDI_PATH = ROOT.resolve("edi").resolve("837p.txt");
     private static final Path SAMPLE_EDI_INVALID_PATH = ROOT.resolve("edi").resolve("837p_error.txt");
 
@@ -124,8 +132,16 @@ public final class ExampleAllFunctions {
                 demoMerge(parsedJson);
                 demoIterators(parsedJson);
 
+                // Native 2.0.0
+                demoModels();
+                String typedJson = demoTypedNumbers();
+                demoParseStream();
+                demoSessions(typedJson);
+                EdiFabricX12.clearModels();
+                System.out.println("  clear_models -> the models added are removed; the map stays");
+
                 demoTeardown();
-            } catch (EdiFabricException | IOException exc) {
+            } catch (EdiFabricException | IOException | InterruptedException | java.util.concurrent.ExecutionException exc) {
                 System.err.println();
                 System.err.println(exc.getMessage());
                 System.err.println(
@@ -322,11 +338,108 @@ public final class ExampleAllFunctions {
     }
 
     /** clear_cache, shutdown_logger */
+    /** add_model, count_models, remove_model, clear_models */
+    private static void demoModels() throws IOException {
+        section("Models by value: addModel, countModels, removeModel, clearModels");
+
+        byte[] model = Files.readAllBytes(MODEL_837P_PATH);
+        EdiFabricX12.addModel(model);
+        System.out.println("  add_model <- map/model837P.json (no key: added under each message's keys)");
+        EdiFabricX12.addModel(model, "837:005010X222A1:ACME");
+        System.out.println("  add_model <- the same model under the key 837:005010X222A1:ACME");
+        System.out.println("  count_models -> " + EdiFabricX12.countModels());
+        EdiFabricX12.removeModel("837:005010X222A1:ACME");
+        System.out.println("  remove_model(837:005010X222A1:ACME) -> count_models " + EdiFabricX12.countModels());
+        try {
+            EdiFabricX12.removeModel("850");
+        } catch (EdiFabricException exc) {
+            System.out.println("  remove_model(850) -> " + exc.getCode() + " " + exc.getNativeMessage());
+        }
+    }
+
+    /** parse with json.typed_numbers, build_with_models */
+    private static String demoTypedNumbers() {
+        section("Typed numbers: parse with json.typed_numbers, buildWithModels");
+
+        String json = EdiFabricX12.parse(SAMPLE_EDI, ParseMode.JSON, "{\"json\":{\"typed_numbers\":true}}").getOutput();
+        System.out.println("  R and Nn elements are JSON numbers: " + preview(json, 300));
+        String edi = EdiFabricX12.buildWithModels(json, System.lineSeparator());
+        System.out.println("  build_with_models -> " + edi.length() + " bytes of X12, by the model of each transaction");
+        System.out.println(preview(edi));
+        return json;
+    }
+
+    /** parse_stream */
+    private static void demoParseStream() throws IOException {
+        section("Streaming parse: parseStream to a file");
+
+        Path file = Files.createTempFile("837p", ".json");
+        try {
+            try (OutputStream out = Files.newOutputStream(file)) {
+                ParseStreamResult result = EdiFabricX12.parseStream(SAMPLE_EDI, out, ParseMode.JSON_VALIDATE, PARSE_CONFIG);
+                System.out.println("  parse_stream -> " + result.getLength() + " bytes written to " + file
+                        + ", validation from byte " + result.getOffset());
+            }
+        } finally {
+            Files.deleteIfExists(file);
+        }
+
+        List<byte[]> blocks = new ArrayList<>();
+        ParseStreamResult result = EdiFabricX12.parseStream(SAMPLE_EDI.getBytes(StandardCharsets.UTF_8), blocks::add,
+                ParseMode.JSON, null);
+        System.out.println("  parse_stream to a handler -> " + blocks.size() + " blocks, " + result.getLength() + " bytes");
+    }
+
+    /** split_open, split_next, merge_open, merge_open_with_models, merge_next, session_result, session_close */
+    private static void demoSessions(String typedJson)
+            throws InterruptedException, java.util.concurrent.ExecutionException {
+        section("Sessions: openSplit on two threads, openMerge, openMergeWithModels");
+
+        // Two splits at once, each on its own thread: startSplit allows only one.
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<String>> splits = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                splits.add(pool.submit(() -> {
+                    List<String> sizes = new ArrayList<>();
+                    try (SplitSession session = EdiFabricX12.openSplit(SAMPLE_EDI, ParseMode.JSON, SPLIT_CONFIG)) {
+                        for (SplitPart part : session) {
+                            sizes.add(Integer.toString(part.getPayload().length));
+                        }
+                    }
+                    return String.join(", ", sizes);
+                }));
+            }
+            for (int i = 0; i < splits.size(); i++) {
+                System.out.println("  open_split " + (i + 1) + " -> sizes [" + splits.get(i).get() + "]");
+            }
+        } finally {
+            pool.shutdown();
+        }
+
+        try (MergeSession merge = EdiFabricX12.openMerge(EdiFabricX12.parse(SAMPLE_EDI).getOutput())) {
+            int count = 0;
+            for (byte[] segment : merge) {
+                count++;
+            }
+            System.out.println("  open_merge -> " + count + " segments");
+        }
+
+        try (MergeSession merge = EdiFabricX12.openMergeWithModels(typedJson)) {
+            List<byte[]> segments = new ArrayList<>();
+            for (byte[] segment : merge) {
+                segments.add(segment);
+            }
+            System.out.println("  open_merge_with_models (typed numbers) -> " + segments.size() + " segments, first "
+                    + new String(segments.get(0), StandardCharsets.UTF_8));
+        }
+    }
+
     private static void demoTeardown() {
         section("Teardown: clear_cache, shutdown_logger");
 
         EdiFabricX12.clearCache();
-        System.out.println("  clear_cache -> map, license, stream state and results reset");
+        System.out.println("  clear_cache -> map, models, license, sessions, stream state and results reset");
         EdiFabricX12.shutdownLogger();
         System.out.println("  shutdown_logger -> logger stopped");
     }

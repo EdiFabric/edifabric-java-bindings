@@ -51,7 +51,10 @@ native build for that version is uploaded there.
    | `GPG_PRIVATE_KEY` | contents of `private.asc` |
    | `GPG_PASSPHRASE` | the key's passphrase |
 
-5. For publishing from your machine only: install JDK 11+ and gpg with the signing key (the
+5. Add a repository secret `EDIFABRIC_SERIAL` (**Settings > Secrets and variables > Actions**) with a
+   Developer or Enterprise serial. The smoke tests parse on every platform, and the demo serial's daily quota
+   (error 639) runs out quickly. Without the secret they fall back to the demo serial.
+6. For publishing from your machine only: install JDK 11+ and gpg with the signing key (the
    scripts run Maven through `./mvnw`, which downloads Maven 3.9.11), and add the user token to
    `~/.m2/settings.xml`:
 

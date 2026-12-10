@@ -1,7 +1,9 @@
 package com.edifabric.nativex12;
 
+import com.sun.jna.Callback;
 import com.sun.jna.Library;
 import com.sun.jna.Pointer;
+import com.sun.jna.ptr.ByteByReference;
 import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.ptr.LongByReference;
 
@@ -59,6 +61,52 @@ interface EdiFabricNative extends Library {
     int merge(IntByReference resultSize);
 
     int get_result(byte[] buffer, int bufferSize);
+
+    /* Models by value (2.0.0) */
+
+    int add_model(byte[] key, int keyLength, byte[] model, int modelLength);
+
+    int remove_model(byte[] key, int keyLength);
+
+    int clear_models();
+
+    int count_models();
+
+    /* Build by the models, streaming parse (2.0.0) */
+
+    int build_with_models(
+            byte[] input, int inputLength,
+            byte[] postfix,
+            byte[] model, int modelLength,
+            byte[] output, int outputCapacity, IntByReference outputLength);
+
+    /** parse_stream's write callback: return 0 to go on, anything else to stop the parse. */
+    interface WriteCallback extends Callback {
+        int invoke(Pointer data, int length, Pointer state);
+    }
+
+    int parse_stream(
+            byte[] input, int inputLength,
+            int mode,
+            byte[] config, int configLength,
+            WriteCallback write, Pointer state,
+            LongByReference outputLength, LongByReference outputOffset);
+
+    /* Sessions (2.0.0) */
+
+    int split_open(byte[] input, int inputLength, int mode, byte[] config, int configLength, LongByReference session);
+
+    int split_next(long session, IntByReference resultSize, IntByReference resultOffset, ByteByReference last);
+
+    int merge_open(byte[] input, int inputLength, LongByReference session);
+
+    int merge_open_with_models(byte[] input, int inputLength, byte[] model, int modelLength, LongByReference session);
+
+    int merge_next(long session, IntByReference resultSize);
+
+    int session_result(long session, byte[] buffer, int bufferSize);
+
+    int session_close(long session);
 
     /* Error messages */
 

@@ -9,6 +9,7 @@ import com.sun.jna.ptr.LongByReference;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,6 +34,10 @@ import java.util.Objects;
  * (grow-and-retry), anything else is an error whose message comes from {@link #getError(int)}.
  *
  * <p>The wrappers handle grow-and-retry internally and throw {@link EdiFabricException} on failure.
+ *
+ * <p>Native 2.0.0 added models by value ({@link #addModel(byte[], String)}), {@link #buildWithModels},
+ * {@link #parseStream(byte[], OutputStream, ParseMode, String)}, and split and merge sessions
+ * ({@link #openSplit(String, ParseMode, String)}, {@link #openMerge(String)}) that run on several threads at once.
  */
 public final class EdiFabricX12 {
     public static final int SUCCESS = 0;
@@ -202,6 +207,10 @@ public final class EdiFabricX12 {
         return current != null ? current : loadLibrary();
     }
 
+    static EdiFabricNative nativeLibrary() {
+        return lib();
+    }
+
     static String platformFileName() {
         String os = System.getProperty("os.name", "").toLowerCase();
         if (os.contains("win")) {
@@ -359,7 +368,10 @@ public final class EdiFabricX12 {
         check(lib().shutdown_logger(), "shutdown_logger");
     }
 
-    /** Reset the model map, split/merge state, last result, license, and logger. */
+    /**
+     * Reset the model map and added models, split/merge state and sessions, last result, license, and logger.
+     * Call it when nothing else is running.
+     */
     public static void clearCache() {
         check(lib().clear_cache(), "clear_cache");
     }
@@ -483,9 +495,20 @@ public final class EdiFabricX12 {
         Objects.requireNonNull(edi, "edi");
         Objects.requireNonNull(mode, "mode");
         byte[] configBytes = utf8(config);
-        int current = capacity > 0 ? capacity : growthEstimate(edi.length);
         IntByReference outLength = new IntByReference(0);
         IntByReference outOffset = new IntByReference(0);
+        int current = capacity;
+        if (capacity <= 0) {
+            // Ask for the size first: the library keeps the output, so the second call only copies it.
+            int rc = lib().parse(edi, edi.length, mode.getValue(), configBytes, configBytes.length, null, 0, outLength, outOffset);
+            if (rc == SUCCESS) {
+                return new ParseResult("", outOffset.getValue());
+            }
+            if (rc != INSUFFICIENT_CAPACITY) {
+                check(rc, "parse");
+            }
+            current = Math.max(1, outLength.getValue());
+        }
 
         while (true) {
             byte[] buffer = new byte[current];
@@ -610,6 +633,189 @@ public final class EdiFabricX12 {
     }
 
     /* ------------------------------------------------------------------ */
+    /* Models by value (Native 2.0.0)                                      */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Add a model (Native JSON) by value, as well as or instead of the map.
+     *
+     * <p>key is a map key ("850", "850:004010", "837:005010X222A1:sender", ...); when null the model is added
+     * under {transaction}:{version} and {transaction}:{model} of each of its messages. The model is copied, and
+     * a key added already is replaced. A parse or split looks in the models added first, then in the map.
+     * Throws 641 (MODEL_INCORRECT) when the JSON isn't a model or has nothing to map it by.
+     */
+    public static void addModel(byte[] model, String key) {
+        Objects.requireNonNull(model, "model");
+        byte[] keyBytes = key == null ? null : utf8(key);
+        check(lib().add_model(keyBytes, keyBytes == null ? 0 : keyBytes.length, model, model.length), "add_model");
+    }
+
+    public static void addModel(byte[] model) {
+        addModel(model, null);
+    }
+
+    public static void addModel(String model, String key) {
+        addModel(utf8(model), key);
+    }
+
+    public static void addModel(String model) {
+        addModel(utf8(model), null);
+    }
+
+    /** Remove the model added under key; 642 (MODEL_NOT_FOUND) when there's none. */
+    public static void removeModel(String key) {
+        byte[] keyBytes = utf8(key);
+        check(lib().remove_model(keyBytes, keyBytes.length), "remove_model");
+    }
+
+    /** Remove every model added with addModel; the map stays. */
+    public static void clearModels() {
+        check(lib().clear_models(), "clear_models");
+    }
+
+    /** The number of keys models were added under. */
+    public static int countModels() {
+        return lib().count_models();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Build by the models (Native 2.0.0)                                  */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Build X12 EDI from JSON by the model of each transaction, found as a parse finds it (the map and the
+     * models added) from its ST and the GS and ISA it's in, or by model, a map's model name (null for none).
+     * JSON parsed with {@code {"json": {"typed_numbers": true}}} must be built with this, not build.
+     */
+    public static String buildWithModels(String jsonText, String postfix, String model, int capacity) {
+        byte[] input = utf8(jsonText);
+        final byte[] postfixBytes = postfix == null ? null : terminated(utf8(postfix));
+        final byte[] modelBytes = model == null ? null : utf8(model);
+        final int modelLength = modelBytes == null ? 0 : modelBytes.length;
+        int current = capacity > 0 ? capacity : Math.max(4096, input.length);
+        byte[] edi = withGrowth(current, "build_with_models",
+                (buffer, cap, outLength) -> lib().build_with_models(
+                        input, input.length, postfixBytes, modelBytes, modelLength, buffer, cap, outLength));
+        return new String(edi, StandardCharsets.UTF_8);
+    }
+
+    public static String buildWithModels(String jsonText, String postfix) {
+        return buildWithModels(jsonText, postfix, null, 0);
+    }
+
+    public static String buildWithModels(String jsonText) {
+        return buildWithModels(jsonText, null, null, 0);
+    }
+
+    private static byte[] terminated(byte[] raw) {
+        byte[] result = new byte[raw.length + 1];
+        System.arraycopy(raw, 0, result, 0, raw.length);
+        return result;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Streaming parse (Native 2.0.0)                                      */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Parse a whole interchange, writing the output to output as it's made, in blocks. Nothing is kept in
+     * memory: for large files written to a file or a response. An exception thrown by the stream stops the
+     * parse and is thrown again here.
+     */
+    public static ParseStreamResult parseStream(byte[] edi, OutputStream output, ParseMode mode, String config)
+            throws IOException {
+        Objects.requireNonNull(output, "output");
+        return parseStream(edi, output::write, mode, config);
+    }
+
+    public static ParseStreamResult parseStream(String edi, OutputStream output, ParseMode mode, String config)
+            throws IOException {
+        return parseStream(utf8(edi), output, mode, config);
+    }
+
+    /**
+     * Parse a whole interchange, giving the output to handler as it's made, in blocks. An exception thrown by
+     * the handler stops the parse and is thrown again here.
+     */
+    public static ParseStreamResult parseStream(byte[] edi, BlockHandler handler, ParseMode mode, String config)
+            throws IOException {
+        Objects.requireNonNull(edi, "edi");
+        Objects.requireNonNull(handler, "handler");
+        Objects.requireNonNull(mode, "mode");
+        byte[] configBytes = utf8(config == null ? null : utf8(config));
+        final Throwable[] failure = new Throwable[1];
+        // Kept in a local until the call returns, so the callback isn't collected while the library calls it.
+        EdiFabricNative.WriteCallback callback = (data, length, state) -> {
+            try {
+                handler.accept(data.getByteArray(0, length));
+                return 0;
+            } catch (Throwable error) {
+                // Never let an exception unwind into the native library.
+                failure[0] = error;
+                return 1;
+            }
+        };
+        LongByReference outLength = new LongByReference(0);
+        LongByReference outOffset = new LongByReference(0);
+        int rc = lib().parse_stream(edi, edi.length, mode.getValue(), configBytes, configBytes.length,
+                callback, Pointer.NULL, outLength, outOffset);
+        if (failure[0] instanceof IOException) {
+            throw (IOException) failure[0];
+        }
+        if (failure[0] instanceof RuntimeException) {
+            throw (RuntimeException) failure[0];
+        }
+        if (failure[0] instanceof Error) {
+            throw (Error) failure[0];
+        }
+        check(rc, "parse_stream");
+        return new ParseStreamResult(outLength.getValue(), outOffset.getValue());
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Sessions (Native 2.0.0)                                             */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Open a split session. config must contain a split section with segment_id. Unlike startSplit, any number
+     * of sessions can be open at once, on different threads. Close it (try-with-resources) when done.
+     */
+    public static SplitSession openSplit(byte[] edi, ParseMode mode, String config) {
+        Objects.requireNonNull(edi, "edi");
+        Objects.requireNonNull(mode, "mode");
+        byte[] configBytes = utf8(config == null ? null : utf8(config));
+        LongByReference handle = new LongByReference(0);
+        check(lib().split_open(edi, edi.length, mode.getValue(), configBytes, configBytes.length, handle), "split_open");
+        return new SplitSession(handle.getValue());
+    }
+
+    public static SplitSession openSplit(String edi, ParseMode mode, String config) {
+        return openSplit(utf8(edi), mode, config);
+    }
+
+    /** Open a merge session from a full interchange JSON document. */
+    public static MergeSession openMerge(String jsonText) {
+        byte[] bytes = utf8(jsonText);
+        LongByReference handle = new LongByReference(0);
+        check(lib().merge_open(bytes, bytes.length, handle), "merge_open");
+        return new MergeSession(handle.getValue());
+    }
+
+    /** Open a merge session that builds by the models, as buildWithModels does; model may be null. */
+    public static MergeSession openMergeWithModels(String jsonText, String model) {
+        byte[] bytes = utf8(jsonText);
+        byte[] modelBytes = model == null ? null : utf8(model);
+        LongByReference handle = new LongByReference(0);
+        check(lib().merge_open_with_models(bytes, bytes.length, modelBytes, modelBytes == null ? 0 : modelBytes.length, handle),
+                "merge_open_with_models");
+        return new MergeSession(handle.getValue());
+    }
+
+    public static MergeSession openMergeWithModels(String jsonText) {
+        return openMergeWithModels(jsonText, null);
+    }
+
+    /* ------------------------------------------------------------------ */
     /* Convenience iterators                                               */
     /* ------------------------------------------------------------------ */
 
@@ -719,16 +925,6 @@ public final class EdiFabricX12 {
         }
     }
 
-    private static int growthEstimate(int inputLength) {
-        long estimate = (long) inputLength * 12L;
-        if (estimate < 4096L) {
-            return 4096;
-        }
-        if (estimate > Integer.MAX_VALUE) {
-            return Integer.MAX_VALUE;
-        }
-        return (int) estimate;
-    }
 
     /**
      * Direct access to the raw exports, for callers that want to own the

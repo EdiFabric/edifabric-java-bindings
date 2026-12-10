@@ -45,6 +45,7 @@ try {
     Push-Location $smoke
     try {
         $classpath = (Get-ChildItem -Filter *.jar).Name -join [IO.Path]::PathSeparator
+        $env:EDIFABRIC_SAMPLES = Split-Path $PSScriptRoot -Parent
         Invoke-Checked java -cp $classpath SmokeTest.java
     }
     finally { Pop-Location }

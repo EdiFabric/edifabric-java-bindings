@@ -38,8 +38,17 @@ ParseResult result = EdiFabricX12.parse(edi, ParseMode.JSON_VALIDATE);
    with `EdiFabricX12.setSerial`: it still works, but checks the serial online on every operation.
 3. Set the model map: `EdiFabricX12.setMap`. `{"default": serial, "maps": {}}` downloads each transaction's model
    from the online spec library; map `message:version` keys to local model files to work offline. Parsing or
-   splitting before this fails with error 615.
+   splitting before this fails with error 615. Or, or as well, add models by value with `EdiFabricX12.addModel(modelJson)`: they're looked up before the map.
 4. Then call `EdiFabricX12.parse`, `EdiFabricX12.build`, or split and merge. On failure the binding throws an exception.
+
+## Native 2.0.0 functions
+
+- `EdiFabricX12.parseStream(edi, outputStream, mode, config)`: the parse output written as it's made. Use it for large files.
+- `EdiFabricX12.openSplit(...)`, `openMerge(...)`, `openMergeWithModels(...)`: sessions; use try-with-resources. Any number
+  can be open at once, on different threads; prefer them to `startSplit`/`startMerge` in new code.
+- `{"json": {"typed_numbers": true}}` in the config writes R and Nn elements as JSON numbers. Build that JSON with
+  `EdiFabricX12.buildWithModels`, not `build`.
+- `addModel`, `removeModel`, `clearModels`, `countModels`: models by value.
 
 ## Parse modes
 
@@ -58,6 +67,7 @@ ParseResult result = EdiFabricX12.parse(edi, ParseMode.JSON_VALIDATE);
 - **628 / 635**: the process isn't licensed. Call the ensure-token step first.
 - **615**: set the model map before parsing or splitting.
 - **640**: the license server can't be reached and no valid token is cached. Check network, firewall and proxy.
+- **641**: `add_model` was given JSON that isn't a Native model. **643**: a closed session was used.
 - The full error table is in README.md.
 
 ## Models and JSON
@@ -68,8 +78,9 @@ ParseResult result = EdiFabricX12.parse(edi, ParseMode.JSON_VALIDATE);
 
 ## Threading
 
-The library keeps process-wide state (model map, license, the active split reader and merge writer). Parse and
-build calls are independent, but don't interleave one split or merge sequence with another from a different thread.
+Parse, `parseStream`, build and sessions can run at once on different threads, for different files. Use each
+session from one thread at a time. `startSplit`/`split` and `startMerge`/`merge` are one of each per process:
+don't interleave them; use sessions. Call `clearCache` only when nothing else is running.
 
 ## Working in this repository
 
